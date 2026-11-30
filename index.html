@@ -1,0 +1,209 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>TD Sketch</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: #000;
+        overflow: hidden;
+        user-select: none;
+      }
+      canvas {
+        display: block;
+        width: 100%;
+        height: 100%;
+      }
+      #src {
+        position: fixed;
+        top: 0;
+        right: 0;
+        margin: 0;
+        padding: 12px;
+        max-width: 46%;
+        max-height: 100%;
+        overflow: auto;
+        background: #000c;
+        color: #8f8;
+        font: 11px monospace;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <canvas id="c"></canvas>
+    <pre id="src"></pre>
+    <script id="s">
+      // Your TouchDesigner network, node for node.
+      // Drag = pan, wheel = depth + time, moving the mouse = faster evolution.
+
+      // ---------- Settings measured in your TD project ----------
+      const TD = {
+        width: 3440, // noise1 resolution
+        height: 1440,
+        heightsPerTx: 2.986, // 1 unit of noise1 tx/ty moves the noise 4300 px = 2.986 screen heights
+        zRate: 1.0, // tz changes the noise about as fast as tx
+        wRate: 0.25, // t4d changes it 0.25x as fast
+        spacing: 64, // transform1 tx: one line every 64 px of lookup
+        dragGain: 100, // math1 gain = null2 lb x 100
+      };
+      const NOISE = { freq: 0.65, spread: 1.9, gain: 0.7, amp: 0.478 }; // calibrated against noise1: feature size, big hills, value spread
+      const PAN_SIGN = -1; // you asked for the drag to go the other way
+      const WHEEL_IN = 0.3; // entry lag on the wheel (s): the one thing that isn't in your TD network
+
+      // ---------- Shader: noise1 -> limit1 -> lookup1 ----------
+      const FRAG = `#extension GL_OES_standard_derivatives : enable
+precision highp float;
+uniform vec4 u;      // noise position: tx, ty, tz, t4d (already scaled)
+uniform vec2 r;      // canvas size
+uniform vec4 nz;     // freq, spread, gain, amp
+
+vec4 hash4(vec4 p) {
+  p = fract(p * vec4(0.1031, 0.1030, 0.0973, 0.1099));
+  p += dot(p, p.wzxy + 33.33);
+  return fract((p.xxyz + p.yzzw) * p.zywx) * 2.0 - 1.0;
+}
+
+// 4D Perlin (gradient) noise
+float perlin(vec4 p) {
+  vec4 i = floor(p), f = fract(p);
+  vec4 s = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float n = 0.0;
+  for (int k = 0; k < 16; k++) {
+    float fk = float(k);
+    vec4 o = vec4(mod(fk, 2.0), mod(floor(fk / 2.0), 2.0), mod(floor(fk / 4.0), 2.0), floor(fk / 8.0));
+    vec4 w = mix(1.0 - s, s, o);
+    n += w.x * w.y * w.z * w.w * dot(normalize(hash4(i + o) + 1e-4), f - o);
+  }
+  return n;
+}
+
+void main() {
+  // noise1: Perlin 4D, fundamental + 2 harmonics, amp/offset 0.5
+  vec4 q = vec4((gl_FragCoord.xy - r * 0.5) / r.y + u.xy, u.z, u.w) * nz.x;
+  float v = 0.0, a = 1.0;
+  for (int k = 0; k < 3; k++) {
+    v += a * perlin(q);
+    q *= nz.y;
+    a *= nz.z;
+  }
+  v = fract(0.5 + nz.w * v); // limit1: loop 0..1
+
+  // lookup1 into add1: a white bar at lookup pixels 1-2 of every 64, blended across one lookup pixel
+  // on each side. Where the noise is flat one lookup pixel covers many screen pixels, so the lines
+  // go fat and soft there, as in TD; where it is steep they stay thin.
+  float x = mod(v * ${TD.width}.0, ${TD.spacing}.0);
+  float fw = max(fwidth(v * ${TD.width}.0), 1e-3); // lookup pixels per screen pixel
+  float e = max(1.0, fw);
+  float L = clamp((1.0 + 0.5 * e - abs(x - 2.0)) / e, 0.0, 1.0);
+
+  gl_FragColor = vec4(vec3(L), 1.0); // -> out1
+}`;
+
+      // ---------- WebGL setup ----------
+      const c = document.getElementById('c');
+      const g = c.getContext('webgl');
+      g.getExtension('OES_standard_derivatives');
+      const prog = g.createProgram();
+      const shader = (type, src) => {
+        const s = g.createShader(type);
+        g.shaderSource(s, src);
+        g.compileShader(s);
+        if (!g.getShaderParameter(s, g.COMPILE_STATUS)) console.error(g.getShaderInfoLog(s));
+        g.attachShader(prog, s);
+      };
+      shader(g.VERTEX_SHADER, 'attribute vec2 a; void main() { gl_Position = vec4(a, 0, 1); }');
+      shader(g.FRAGMENT_SHADER, FRAG);
+      g.linkProgram(prog);
+      g.useProgram(prog);
+      g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer());
+      g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), g.STATIC_DRAW);
+      g.enableVertexAttribArray(0);
+      g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);
+      const U = (name) => g.getUniformLocation(prog, name);
+
+      // ---------- Lag CHOP ----------
+      // Processing's lerp(), with the step worked out from the frame time:
+      // reaches 90% of a change in `up` seconds when rising, `down` seconds when falling.
+      const lag = (cur, target, up, down, dt) => {
+        const t = target > cur ? up : down;
+        return t <= 0 ? target : cur + (target - cur) * (1 - Math.pow(0.1, dt / t));
+      };
+
+      // ---------- mousein1 ----------
+      // Like mousein1's "aspect" output: position across the whole screen, -1..1 top to bottom and
+      // the same units sideways, so a hand movement moves it as much as in TD whatever the window size.
+      const mouse = [0, 0, 0]; // tx, ty, wh += 0.01 per wheel notch
+      const btn = [0, 0, 0]; // lb, mb, rb (lb opens the drag gate)
+      const which = (e) => (e.button === 0 ? 0 : e.button === 1 ? 1 : 2);
+      addEventListener('mousedown', (e) => (btn[which(e)] = 1));
+      addEventListener('mouseup', (e) => (btn[which(e)] = 0));
+      addEventListener('contextmenu', (e) => e.preventDefault());
+      addEventListener('wheel', (e) => (mouse[2] -= e.deltaY * 1e-4));
+      addEventListener('mousemove', (e) => {
+        mouse[0] = ((e.screenX - screen.width / 2) / screen.height) * 2;
+        mouse[1] = (-(e.screenY - screen.height / 2) / screen.height) * 2;
+      });
+
+      // ---------- CHOP state ----------
+      const prev = [0, 0, 0]; // delay1
+      const lag1 = [0, 0, 0];
+      const lag3 = [0, 0, 0];
+      const pos = [0, 0, 0]; // speed1 -> null1
+      let gate = 0; // lag2 -> null2
+      let t4 = 0; // speed2 -> null3
+      let wheel = 0; // wheel after the entry lag
+      let prevWheel = 0;
+      let acc = 0;
+      let last = performance.now();
+
+      // One 60 fps TouchDesigner frame
+      function step(dt) {
+        wheel = lag(wheel, mouse[2], WHEEL_IN, WHEEL_IN, dt);
+        const input = [mouse[0], mouse[1], wheel]; // select1: tx ty wh
+
+        const on = btn[0] || Math.abs(wheel - prevWheel) > 1e-6 ? 1 : 0; // select2 lb OR logic2 (wheel changed) -> logic1
+        prevWheel = wheel;
+        gate = lag(gate, on, 0, 2, dt); // lag2: 0 s up, 2 s down
+
+        let sum = 0;
+        for (let i = 0; i < 3; i++) {
+          // Mouse movement only pushes while the left button is held; the wheel keeps lag2's gate.
+          // (In your TD network lag2 also lets movement push for up to 2 s after letting go.)
+          const open = i < 2 ? btn[0] : gate;
+          const v = (input[i] - prev[i]) * open * TD.dragGain; // select1 - delay1, gain x 100 -> math1
+          prev[i] = input[i];
+          lag1[i] = lag(lag1[i], v, 2, 2, dt); // lag1: 2 s
+          pos[i] += lag1[i] * dt; // speed1
+          lag3[i] = lag(lag3[i], Math.abs(v), 1, 1, dt); // function1 abs -> lag3: 1 s
+          sum += Math.min(Math.max(lag3[i], 0), 0.1); // limit2 0..0.1, math2 adds the channels
+        }
+        t4 += sum * 0.1 * dt; // math2 x 0.1 -> speed2
+      }
+
+      function frame(now) {
+        acc += Math.min((now - last) / 1000, 0.25);
+        last = now;
+        for (const dt = 1 / 60; acc >= dt; acc -= dt) step(dt); // TD's 60 fps, whatever the screen's refresh
+
+        c.width = innerWidth;
+        c.height = innerHeight;
+        g.viewport(0, 0, c.width, c.height);
+
+        const k = PAN_SIGN * TD.heightsPerTx;
+        const t4d = t4 - now / 1000 / 512 + pos[2] * 5; // noise1 t4d = null3 - absTime/512 + null1 wh x 5
+        g.uniform4f(U('u'), pos[0] * k, pos[1] * k, pos[2] * k * TD.zRate, t4d * TD.heightsPerTx * TD.wRate);
+        g.uniform2f(U('r'), c.width, c.height);
+        g.uniform4f(U('nz'), NOISE.freq, NOISE.spread, NOISE.gain, NOISE.amp);
+        g.drawArrays(g.TRIANGLES, 0, 3);
+        requestAnimationFrame(frame);
+      }
+      requestAnimationFrame(frame);
+
+      document.getElementById('src').textContent = document.getElementById('s').textContent.trim();
+    </script>
+  </body>
+</html>
