@@ -17,25 +17,10 @@
         width: 100%;
         height: 100%;
       }
-      #src {
-        position: fixed;
-        top: 0;
-        right: 0;
-        margin: 0;
-        padding: 12px;
-        max-width: 46%;
-        max-height: 100%;
-        overflow: auto;
-        background: #000c;
-        color: #8f8;
-        font: 11px monospace;
-        white-space: pre-wrap;
-      }
     </style>
   </head>
   <body>
     <canvas id="c"></canvas>
-    <pre id="src"></pre>
     <script id="s">
       // Your TouchDesigner network, node for node.
       // Drag = pan, wheel = depth + time, moving the mouse = faster evolution.
@@ -202,8 +187,6 @@ void main() {
         requestAnimationFrame(frame);
       }
       requestAnimationFrame(frame);
-
-      document.getElementById('src').textContent = document.getElementById('s').textContent.trim();
     </script>
   </body>
 </html>
