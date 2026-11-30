@@ -23,7 +23,8 @@
     <canvas id="c"></canvas>
     <script id="s">
       // Your TouchDesigner network, node for node.
-      // Drag = pan, wheel = depth + time, moving the mouse = faster evolution.
+      // Drag = push the lines against the window edges (they spring back), wheel = depth + time,
+      // moving the mouse = faster evolution.
 
       // ---------- Settings measured in your TD project ----------
       const TD = {
@@ -34,8 +35,12 @@
         wRate: 0.25, // t4d changes it 0.25x as fast
         spacing: 64, // transform1 tx: one line every 64 px of lookup
         dragGain: 100, // math1 gain = null2 lb x 100
+        pushGain: 2, // math_push: lag1 tx/ty x 2 -> limit_push clamps to -0.9..0.9
+        springK: 40, // spring_push: spring constant
+        springDamping: 4, // spring_push: damping (lower = more wobble)
       };
       const NOISE = { freq: 0.65, spread: 1.9, gain: 0.7, amp: 0.478 }; // calibrated against noise1: feature size, big hills, value spread
+      const PAN = 0; // noise1 tx/ty = null1 x 0: dragging bends the lines instead of panning (1 to pan again)
       const PAN_SIGN = -1; // you asked for the drag to go the other way
       const WHEEL_IN = 0.3; // entry lag on the wheel (s): the one thing that isn't in your TD network
 
@@ -43,6 +48,7 @@
       const FRAG = `#extension GL_OES_standard_derivatives : enable
 precision highp float;
 uniform vec4 u;      // noise position: tx, ty, tz, t4d (already scaled)
+uniform vec2 uPush;  // warp_uv: -0.9 .. 0.9 per axis
 uniform vec2 r;      // canvas size
 uniform vec4 nz;     // freq, spread, gain, amp
 
@@ -68,7 +74,11 @@ float perlin(vec4 p) {
 
 void main() {
   // noise1: Perlin 4D, fundamental + 2 harmonics, amp/offset 0.5
-  vec4 q = vec4((gl_FragCoord.xy - r * 0.5) / r.y + u.xy, u.z, u.w) * nz.x;
+  // warp_uv -> remap_warp: pin the four window edges and bend the space between them.
+  // uPush > 0 slides everything right: lines bunch up on the right, spread on the left.
+  vec2 uv = gl_FragCoord.xy / r;
+  uv -= uPush * sin(3.14159265 * uv) / 3.14159265;
+  vec4 q = vec4((uv * r - r * 0.5) / r.y + u.xy, u.z, u.w) * nz.x;
   float v = 0.0, a = 1.0;
   for (int k = 0; k < 3; k++) {
     v += a * perlin(q);
@@ -142,6 +152,8 @@ void main() {
       let t4 = 0; // speed2 -> null3
       let wheel = 0; // wheel after the entry lag
       let prevWheel = 0;
+      const push = [0, 0]; // spring_push -> null_warp
+      const pushSpeed = [0, 0];
       let acc = 0;
       let last = performance.now();
 
@@ -167,6 +179,13 @@ void main() {
           sum += Math.min(Math.max(lag3[i], 0), 0.1); // limit2 0..0.1, math2 adds the channels
         }
         t4 += sum * 0.1 * dt; // math2 x 0.1 -> speed2
+
+        // select_push (lag1 tx ty) -> math_push -> limit_push -> spring_push (Spring CHOP, mass 1)
+        for (let i = 0; i < 2; i++) {
+          const target = Math.min(Math.max(lag1[i] * TD.pushGain, -0.9), 0.9);
+          pushSpeed[i] += (TD.springK * (target - push[i]) - TD.springDamping * pushSpeed[i]) * dt;
+          push[i] += pushSpeed[i] * dt;
+        }
       }
 
       function frame(now) {
@@ -178,9 +197,16 @@ void main() {
         c.height = innerHeight;
         g.viewport(0, 0, c.width, c.height);
 
-        const k = PAN_SIGN * TD.heightsPerTx;
+        const k = PAN * PAN_SIGN * TD.heightsPerTx;
         const t4d = t4 - now / 1000 / 512 + pos[2] * 5; // noise1 t4d = null3 - absTime/512 + null1 wh x 5
-        g.uniform4f(U('u'), pos[0] * k, pos[1] * k, pos[2] * k * TD.zRate, t4d * TD.heightsPerTx * TD.wRate);
+        g.uniform4f(
+          U('u'),
+          pos[0] * k,
+          pos[1] * k,
+          pos[2] * PAN_SIGN * TD.heightsPerTx * TD.zRate,
+          t4d * TD.heightsPerTx * TD.wRate,
+        );
+        g.uniform2f(U('uPush'), Math.min(Math.max(push[0], -0.95), 0.95), Math.min(Math.max(push[1], -0.95), 0.95));
         g.uniform2f(U('r'), c.width, c.height);
         g.uniform4f(U('nz'), NOISE.freq, NOISE.spread, NOISE.gain, NOISE.amp);
         g.drawArrays(g.TRIANGLES, 0, 3);
